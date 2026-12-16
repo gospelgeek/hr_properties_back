@@ -151,7 +151,9 @@ class GoogleLoginView(APIView):
             idinfo = id_token.verify_oauth2_token(
                 token, 
                 google_requests.Request(), 
-                configured_client_id
+                configured_client_id,
+                # Tolerar pequeñas diferencias entre el reloj del servidor y Google.
+                clock_skew_in_seconds=10,
             )
 
             logger.warning(
