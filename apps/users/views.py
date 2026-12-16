@@ -13,8 +13,40 @@ from django.contrib.auth import authenticate, get_user_model
 from django.conf import settings
 from apps.users.models import Role
 import os
+import base64
+import json
+import logging
+
+
+logger = logging.getLogger(__name__)
 
 User = get_user_model()
+
+
+def _mask_client_id(value):
+    if not value:
+        return '<missing>'
+    value = str(value)
+    if len(value) <= 12:
+        return value[:3] + '...'
+    return f'{value[:8]}...{value[-12:]}'
+
+
+def _get_unverified_token_debug(token):
+    """Return non-sensitive JWT claims for troubleshooting without logging the token."""
+    try:
+        payload = token.split('.')[1]
+        payload += '=' * (-len(payload) % 4)
+        claims = json.loads(base64.urlsafe_b64decode(payload.encode('ascii')))
+        return {
+            'aud': claims.get('aud'),
+            'iss': claims.get('iss'),
+            'exp': claims.get('exp'),
+            'iat': claims.get('iat'),
+            'email_verified': claims.get('email_verified'),
+        }
+    except Exception as exc:
+        return {'decode_error': type(exc).__name__}
 
 
 class LoginSerializer(serializers.Serializer):
@@ -98,13 +130,35 @@ class GoogleLoginView(APIView):
             return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
         
         token = serializer.validated_data['id_token']
+
+        configured_client_id = settings.GOOGLE_OAUTH_CLIENT_ID
+        logger.warning(
+            '[GOOGLE_AUTH] received token: length=%s, parts=%s, configured_client_id=%s, claims=%s',
+            len(token),
+            len(token.split('.')),
+            _mask_client_id(configured_client_id),
+            _get_unverified_token_debug(token),
+        )
+
+        if not configured_client_id:
+            logger.error('[GOOGLE_AUTH] GOOGLE_CLIENT_ID is missing in Django runtime')
+            return Response({
+                'error': 'Google OAuth is not configured on the server'
+            }, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
         
         try:
             # Verificar el token con Google
             idinfo = id_token.verify_oauth2_token(
                 token, 
                 google_requests.Request(), 
-                settings.GOOGLE_OAUTH_CLIENT_ID
+                configured_client_id
+            )
+
+            logger.warning(
+                '[GOOGLE_AUTH] token verified: issuer=%s, audience=%s, email_verified=%s',
+                idinfo.get('iss'),
+                idinfo.get('aud'),
+                idinfo.get('email_verified'),
             )
             
             # Extraer información
@@ -118,6 +172,11 @@ class GoogleLoginView(APIView):
             allowed_admin_emails = [e.strip() for e in allowed_admin_emails if e.strip()]
             
             if email not in allowed_admin_emails:
+                logger.warning(
+                    '[GOOGLE_AUTH] email not authorized: email_domain=%s, configured_admin_count=%s',
+                    email.split('@')[-1] if '@' in email else '<invalid>',
+                    len(allowed_admin_emails),
+                )
                 return Response({
                     'error': 'Email not authorized as administrator'
                 }, status=status.HTTP_403_FORBIDDEN)
@@ -162,8 +221,12 @@ class GoogleLoginView(APIView):
             })
             
         except ValueError as e:
-            print(f"Error verificando token de Google: {e}")
-            print("client id", os.getenv('GOOGLE_OAUTH_CLIENT_ID'))
+            logger.exception(
+                '[GOOGLE_AUTH] token verification failed: error=%s, configured_client_id=%s, claims=%s',
+                str(e),
+                _mask_client_id(configured_client_id),
+                _get_unverified_token_debug(token),
+            )
             return Response({
                 'error': 'Token de Google inválido'
             }, status=status.HTTP_401_UNAUTHORIZED)
